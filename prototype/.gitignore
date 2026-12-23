@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.cache/
+.venv/
+*.pt
+*.parquet
+.env
+experiments/model/
+experiments/mini/
+experiments/answers.jsonl
+experiments/full/*
+!experiments/full/*.py

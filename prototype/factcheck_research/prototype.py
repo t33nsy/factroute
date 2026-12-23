@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from .pipeline import Claim, Verifiers, check_answer, verify_claim
+from .web_search import keywords, missing_quantities, wikipedia_passages, wikipedia_url
 from .wikidata_verifier import DATE_PROPERTIES, PROPERTIES, claim_interval, normalized_label, statement_evidence, wikidata_interval, WikidataVerifier, result
 
 OPENAI_MODEL = None
@@ -107,7 +108,19 @@ SUPPORTED means the passages directly support the entire claim. REFUTED requires
 contradictory evidence. Use NEI if evidence is missing, ambiguous, contradictory across
 credible sources, or only covers part of the claim. Give a short reason in English.
 For each cited source include its numeric id and an exact short quote copied from its
-passage. Cite at least one source for SUPPORTED or REFUTED. Do not generate URLs."""
+passage. Use the shortest sufficient excerpt. Cite at least one source for SUPPORTED
+or REFUTED. Do not generate URLs. Check the quotes themselves for all conditions,
+including counts, dates and order. Do not infer the number of terms from dates alone.
+If any condition lacks evidence and none is contradicted, return NEI."""
+
+
+def needs_order_evidence(text: str) -> bool:
+    # A performer or a release date alone cannot establish release order.
+    return bool(re.search(
+        r"\b(?:first|second|third|fourth|fifth|last|latest|debut|\d+(?:st|nd|rd|th))"
+        r"\s+(?:[\w-]+\s+){0,4}(?:album|record|single|release|song|track|ep)\b",
+        text, re.IGNORECASE,
+    ))
 
 
 class ServiceError(RuntimeError):
@@ -152,7 +165,9 @@ def request_json(service: str, url: str, *, body: dict | None = None, headers: d
 
 
 class Services:
-    def __init__(self, *, backend: str, model: str, local_url: str, request=request_json):
+    def __init__(self, *, backend: str, model: str, local_url: str, request=request_json, search_provider="tavily"):
+        self.search_provider = search_provider
+        self.search_log = []
         self.backend = backend
         self.model = model
         self.local_url = local_url
@@ -302,6 +317,8 @@ class Services:
                 time.sleep(max(delay, error.retry_after))
 
     def graph_verify(self, claim: dict, context: str = "") -> dict:
+        if claim.get("property") in {"P175", "P577", "GENERIC"} and needs_order_evidence(context):
+            return result("NEI", "A single graph statement cannot establish release order.")
         try:
             if claim["property"] == "GENERIC":
                 return self.verify_direct_triple(claim, context=context)
@@ -378,6 +395,8 @@ class Services:
         return result("NEI", "No supporting statement was found.")
 
     def repair_graph(self, claim: str, mapping: dict, baseline: dict | None) -> dict:
+        if needs_order_evidence(claim):
+            return result("NEI", "Release order needs additional evidence.")
         baseline = baseline or {}
         data = {"claim": claim, "mapping": mapping, "reason": baseline.get("reason"),
                 "linking": baseline.get("linking", {})}
@@ -402,6 +421,21 @@ class Services:
 
     def search(self, claim: str) -> list[dict]:
         self.counts["web_search_requests"] += 1
+        query = keywords(claim) if self.search_provider == "wikipedia" else claim
+        if self.search_provider == "wikipedia":
+            response = self.request("Wikipedia", wikipedia_url(query),
+                                    headers={"User-Agent": self.wikidata_agent})
+            try:
+                pages = wikipedia_passages(response)
+            except ValueError as exc:
+                raise ServiceError(str(exc)) from exc
+        else:
+            pages = self.search_tavily(query)
+        self.search_log.append({"claim": claim, "query": query, "provider": self.search_provider,
+                                "sources": [{k: p[k] for k in ("id", "url", "title")} for p in pages]})
+        return pages
+
+    def search_tavily(self, claim: str) -> list[dict]:
         response = self.request(
             "Tavily",
             SEARCH_URL,
@@ -426,7 +460,7 @@ class Services:
         by_id = {passage["id"]: passage for passage in passages}
         evidence = []
         for citation in value["citations"]:
-            if not isinstance(citation, dict) or not isinstance(citation.get("id"), int):
+            if not isinstance(citation, dict) or type(citation.get("id")) is not int:
                 continue
             if not isinstance(citation.get("quote"), str):
                 continue
@@ -436,6 +470,11 @@ class Services:
                 evidence.append({"url": source["url"], "title": source["title"], "quote": quote})
         if value["label"] not in VERDICTS or (value["label"] != "NEI" and not evidence):
             return {"label": "NEI", "reason": "The model verdict has no verifiable supporting quote.", "evidence": []}
+        if value["label"] == "SUPPORTED":
+            missing = missing_quantities(claim, [e["quote"] for e in evidence])
+            if missing:
+                return {"label": "NEI", "reason": "Quoted evidence omits quantities: " + ", ".join(missing),
+                        "evidence": evidence}
         return {"label": value["label"], "reason": value["reason"], "evidence": evidence}
 
     def verifiers(self, *, graph_repair: bool = False) -> Verifiers:
@@ -448,9 +487,9 @@ def validate_configuration(parser: argparse.ArgumentParser, args, services: Serv
         return
     if args.backend == "openai" and not services.openai_key:
         parser.error("Set OPENAI_API_KEY or select --backend llama.cpp.")
-    if args.mode != "graph-only" and not services.search_key:
+    if args.mode != "graph-only" and args.search_provider == "tavily" and not services.search_key:
         parser.error("Set TAVILY_API_KEY for hybrid or web-only mode.")
-    if args.mode != "web-only" and not services.wikidata_agent:
+    if (args.mode != "web-only" or args.search_provider == "wikipedia") and not services.wikidata_agent:
         parser.error("Set WIKIDATA_USER_AGENT with your contact information for Wikidata.")
     if args.backend == "llama.cpp":
         address = urlsplit(services.local_url)
@@ -465,12 +504,23 @@ def main() -> int:
     inputs.add_argument("--answer-file", type=Path, help="Path to a UTF-8 text file containing the LLM answer.")
     inputs.add_argument("--claim", action="append", help="A claim to verify. This option can be repeated.")
     parser.add_argument("--question", default="", help="The question that provides context for the LLM answer.")
-    parser.add_argument("--mode", choices=("hybrid", "graph-only", "web-only"), default="hybrid")
+    parser.add_argument("--verifier", choices=("llm", "base", "tuned"), default="llm",
+                        help="Web verdict from the configured LLM or MiniLMv2 NLI.")
+    parser.add_argument("--nli-model", type=Path, help="Local base MiniLMv2 model directory.")
+    parser.add_argument("--extractor", choices=("default", "zero", "few", "two"), default="default",
+                        help="Answer extraction. Experimental methods require local Ollama.")
+    parser.add_argument("--mode", choices=("hybrid", "graph-only", "web-only", "routed"), default="hybrid")
+    parser.add_argument("--encoder", type=Path, help="Local MiniLM directory for routed mode.")
+    parser.add_argument("--search-provider", choices=("tavily", "wikipedia"), default="tavily")
     parser.add_argument("--backend", choices=("openai", "llama.cpp"), default="llama.cpp")
     parser.add_argument("--model", default=os.getenv("FACTCHECK_MODEL"))
     parser.add_argument("--llama-url", default=LOCAL_URL)
     parser.add_argument("--graph-repair", action="store_true", help="Reanalyze the claim after an NEI verdict.")
     args = parser.parse_args()
+    if args.verifier != "llm" and (args.demo or args.mode == "graph-only"):
+        parser.error("NLI requires a live web stage.")
+    if args.extractor != "default" and (not args.answer_file or args.backend != "llama.cpp"):
+        parser.error("Experimental extraction requires --answer-file and local Ollama.")
 
     model = args.model or (LOCAL_MODEL if args.backend == "llama.cpp" else OPENAI_MODEL)
     if not model:
@@ -480,9 +530,23 @@ def main() -> int:
         from .prototype_example import ANSWER, QUESTION, fixture_request
 
         options["request"] = fixture_request
-    services = Services(**options)
+    if args.demo and args.search_provider != "tavily":
+        parser.error("The offline demo uses Tavily fixtures. Use --claim for live Wikipedia search.")
+    services = Services(**options, search_provider=args.search_provider)
     validate_configuration(parser, args, services)
     verifiers = services.verifiers(graph_repair=args.graph_repair)
+    if args.verifier != "llm":
+        try:
+            from .nli import NLI
+            verifiers.nli = NLI(args.verifier == "tuned", args.nli_model)
+        except (ImportError, OSError, ValueError, RuntimeError) as error:
+            parser.error(f"Cannot load NLI: {error}. See RUN.md.")
+    if args.mode == "routed":
+        try:
+            from .claim_router.router import classifier
+            verifiers.classify = classifier(args.encoder)
+        except (ImportError, OSError, ValueError) as error:
+            parser.error(f"Cannot load claim router: {error}")
     try:
         if args.claim:
             if any(not text.strip() for text in args.claim):
@@ -499,7 +563,12 @@ def main() -> int:
                 answer = args.answer_file.read_text(encoding="utf-8-sig")
                 if not answer.strip():
                     parser.error("The answer file is empty.")
-            claims = check_answer(services.extract, verifiers, question, answer, mode=args.mode)["claims"]
+            if args.extractor == "default":
+                claims = check_answer(services.extract, verifiers, question, answer, mode=args.mode)["claims"]
+            else:
+                from .atomic import extract
+                texts = extract(services, args.extractor, question, answer)
+                claims = [verify_claim(services.extract, verifiers, Claim(t), mode=args.mode) for t in texts]
     except (ServiceError, OSError, UnicodeError) as error:
         print(error, file=sys.stderr)
         return 1
@@ -512,9 +581,12 @@ def main() -> int:
         "demo": args.demo,
         "graph_repair": args.graph_repair,
         "mode": args.mode,
+        "extractor": args.extractor if not args.claim else None,
+        "web_verifier": args.verifier if args.mode != "graph-only" else None,
         "backend": args.backend,
         "model": services.resolved_model or model,
         "counts": services.counts,
+        "web_searches": services.search_log,
         "llm_usage_by_stage": services.llm_usage,
         "claims": rows,
     }, ensure_ascii=False, indent=2))

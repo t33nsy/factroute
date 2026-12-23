@@ -64,8 +64,20 @@ def extract_claims(llm: LLM, question: str, answer: str) -> list[Claim]:
 
 
 
-Mode = Literal["hybrid", "graph-only", "web-only"]
+Mode = Literal["hybrid", "graph-only", "web-only", "routed"]
 Passage = str | dict
+
+
+def use_graph(mode: Mode, route: str | None = None) -> bool:
+    if mode == "routed":
+        if route not in ("rule", "compound", "text"):
+            raise ValueError("A valid predicted evidence type is required for routed mode.")
+        return route == "rule"
+    return mode != "web-only"
+
+
+def needs_web(mode: Mode, graph_label: str | None) -> bool:
+    return mode != "graph-only" and graph_label not in ("SUPPORTED", "REFUTED")
 
 
 @dataclass
@@ -76,11 +88,18 @@ class Verifiers:
     map_claim: Callable[[str], dict] | None = None
     repair_graph: Callable[[str, dict, dict | None], dict] | None = None
     graph_with_context: Callable[[dict, str], dict] | None = None
+    classify: Callable[[str], str] | None = None
 
 
 def verify_claim(llm: LLM, v: Verifiers, c: Claim, *, mode: Mode = "hybrid") -> Claim:
     kg = None
-    if mode != "web-only":
+    route = None
+    if mode == "routed":
+        if v.classify is None:
+            raise ValueError("Missing classifier for routed mode.")
+        route = v.classify(c.text)
+        c.evidence.append({"predicted_type": route})
+    if use_graph(mode, route):
         c.triple = (
             v.map_claim(c.text) if v.map_claim else parse_json(llm(TRIPLE_PROMPT.format(claim=c.text)))
         )
@@ -92,13 +111,10 @@ def verify_claim(llm: LLM, v: Verifiers, c: Claim, *, mode: Mode = "hybrid") -> 
             c.evidence.append({"graph_repair": repaired})
             if repaired["verdict"] == "SUPPORTED":
                 kg = repaired
-        if kg and kg["verdict"] in ("SUPPORTED", "REFUTED"):
-            c.label, c.source = kg["verdict"], "kg"
-            c.score = 1.0 if c.label == "SUPPORTED" else 0.0
-            c.reason = kg.get("reason")
-            return c
-        if mode == "graph-only":
-            c.label, c.source = "NEI", "kg"
+        if not needs_web(mode, kg["verdict"] if kg else None):
+            c.label, c.source = kg["verdict"] if kg else "NEI", "kg"
+            if c.label != "NEI":
+                c.score = 1.0 if c.label == "SUPPORTED" else 0.0
             c.reason = kg.get("reason") if kg else "The claim falls outside the Wikidata rule set."
             return c
 
